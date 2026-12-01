@@ -32,6 +32,10 @@ services:
       RETRY_WINDOW_SECONDS: "30"
       # 导出 COPY 每批读取的行数
       COPY_ITERSIZE: "2000"
+      # 续页凭据自首页起的有效期（秒），需求固定 2 分钟
+      CURSOR_TTL_SECONDS: "120"
+      # 退役查询表的巡检间隔（秒）
+      RESTORE_SWEEP_INTERVAL: "5"
     ports:
       - "8000:8000"
     volumes:
@@ -48,7 +52,13 @@ services:
       PG_DSN: "postgresql://backup:backup@db:5432/appdb"
       BACKUP_DIR: "/tmp/backups"
       RETRY_WINDOW_SECONDS: "30"
-    entrypoint: ["python", "-m", "unittest", "tests.test_integration_pg", "-v"]
+      # 集成测试用短 TTL，真实等待 3 秒即可验证过期语义
+      CURSOR_TTL_SECONDS: "3"
+      RESTORE_SWEEP_INTERVAL: "1"
+    entrypoint:
+      - "python"
+      - "-c"
+      - "import unittest, sys; sys.exit(0 if unittest.TextTestRunner(verbosity=2).run(unittest.TestLoader().loadTestsFromNames(['tests.test_core','tests.test_restore_core','tests.test_integration_pg'])).wasSuccessful() else 1)"
     volumes:
       - ./tests:/app/tests:ro
 

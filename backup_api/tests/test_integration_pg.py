@@ -10,7 +10,9 @@
   - pg_export_snapshot / SET TRANSACTION SNAPSHOT 同快照语义；
   - 备份期间业务写入对快照不可见；
   - 导出连接硬关闭后补读可恢复；
-  - pg_terminate_backend 干掉 holder 后整单失败。
+  - pg_terminate_backend 干掉 holder 后整单失败；
+  - LIKE ... INCLUDING ALL 暂存表约束、COPY 装载、单事务 RENAME 原子换版；
+  - 换版后查询切到备份版本、旧凭据续读旧版本、TTL 过期、退役表 GC。
 """
 from __future__ import annotations
 
@@ -27,9 +29,18 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app.manager import BackupManager, SnapshotInvalidError  # noqa: E402
 from app.models import JobStatus, TableStatus  # noqa: E402
 from app.pg_backend import PgBackend  # noqa: E402
+from app.pg_restore_backend import PgRestoreBackend  # noqa: E402
+from app.restore_manager import (  # noqa: E402
+    CursorExpiredError,
+    RestoreManager,
+)
+from app.restore_models import ORIGINAL_VERSION, RestoreStatus  # noqa: E402
+from app.restore_package import build_bad_zip  # noqa: E402
 
 DSN = os.environ.get("PG_DSN", "postgresql://backup:backup@db:5432/appdb")
 WINDOW = float(os.environ.get("RETRY_WINDOW_SECONDS", "30"))
+# 集成环境用短 TTL，便于在测试里真实等待过期
+TTL = float(os.environ.get("CURSOR_TTL_SECONDS", "3"))
 
 
 def async_test(coro):
@@ -138,6 +149,109 @@ class PgIntegrationCase(unittest.TestCase):
         self.assertIs(job.status, JobStatus.FAILED)
         with self.assertRaises(SnapshotInvalidError):
             await self.mgr.retry_table(job.job_id, "details")
+
+
+class PgRestoreIntegrationCase(unittest.TestCase):
+    """换版查询全链路：真实 PG 的暂存约束、COPY、原子换版、分页与 GC。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.mkdtemp(prefix="restore-pg-it-")
+        cls.backup_mgr = BackupManager(
+            PgBackend(DSN), backup_dir=cls.tmp,
+            retry_window_seconds=WINDOW, sweep_interval=0.2,
+        )
+        cls.restore = RestoreManager(
+            PgRestoreBackend(DSN), backup_dir=cls.tmp,
+            ttl_seconds=TTL, sweep_interval=0.5,
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    @async_test
+    async def test_pg_restore_swap_pagination_ttl_gc(self):
+        await self.backup_mgr.start()
+        await self.restore.start()
+        self.assertEqual(self.restore.active_version_id(), ORIGINAL_VERSION)
+
+        # 1) 先做一个成功备份拿到 ZIP
+        job = await self.backup_mgr.create_job()
+        await _wait_done(job, 30)
+        zip_path = self.backup_mgr.zip_path_if_ready(job.job_id)
+        with zipfile.ZipFile(zip_path) as zf:
+            self.assertEqual(sorted(zf.namelist()), ["details.csv", "orders.csv"])
+
+        # 2) 装载换版：两表 COPY + 约束校验 + 单事务 RENAME
+        version = await self.restore.restore_from_job(job, zip_path)
+        self.assertIs(version.status, RestoreStatus.ACTIVE)
+        self.assertEqual(self.restore.active_version_id(), job.job_id)
+        # 备份行数与原表当前行数一致（本测试期间未写业务数据）
+        self.assertEqual(version.rows_orders, job.tables["orders"].rows_exported)
+        self.assertEqual(version.rows_details, job.tables["details"].rows_exported)
+
+        # 3) 按单号查首页（取一个真实单号）
+        order_no = await self._first_order_no(version.orders_table)
+        first = await self.restore.query_first_page(order_no, page_size=10)
+        self.assertEqual(first.version_id, job.job_id)
+        self.assertEqual(first.order["order_no"], order_no)
+
+        # 4) 续页凭据 TTL：等待真实过期后必须重新查
+        if first.cursor is not None:
+            token = first.cursor.token
+            await asyncio.sleep(TTL + 0.5)
+            with self.assertRaises(CursorExpiredError):
+                await self.restore.query_next_page(token)
+        again = await self.restore.query_first_page(order_no, page_size=10)
+        self.assertIsNotNone(again.cursor)
+
+        # 5) 坏包：FK 孤儿明细必须被 PG 约束/显式校验拒绝，原版不动
+        bad = os.path.join(self.tmp, "bad_fk.zip")
+        build_bad_zip("fk_orphan", bad)
+
+        class _Bad:
+            pass
+
+        bad_job = _Bad()
+        bad_job.job_id = "badpkg-fk_orphan"
+        bad_job.zip_path = bad
+        from app.restore_backend import RestoreLoadError
+        with self.assertRaises(RestoreLoadError):
+            await self.restore.restore_from_job(bad_job, bad)
+        self.assertEqual(self.restore.active_version_id(), job.job_id)
+
+        # 6) 第二次换版后，旧版本退役；无有效凭据时 GC 清物理表
+        self.restore.expire_all_cursors()
+        job2 = await self.backup_mgr.create_job()
+        await _wait_done(job2, 30)
+        await self.restore.restore_from_job(
+            job2, self.backup_mgr.zip_path_if_ready(job2.job_id)
+        )
+        retired = self.restore.get_version(job.job_id)
+        self.assertIs(retired.status, RestoreStatus.RETIRED)
+        dropped = await self.restore.gc_retired_versions()
+        self.assertIn(job.job_id, dropped)
+        # 退役物理表确实已 DROP
+        import psycopg
+        conn = await self.restore.backend._connect()
+        try:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT to_regclass(%s)", (retired.orders_table,)
+                )
+                self.assertIsNone((await cur.fetchone())[0])
+        finally:
+            await conn.close()
+
+    async def _first_order_no(self, table: str) -> str:
+        conn = await self.restore.backend._connect()
+        try:
+            async with conn.cursor() as cur:
+                await cur.execute(f"SELECT order_no FROM {table} ORDER BY order_id LIMIT 1")
+                return (await cur.fetchone())[0]
+        finally:
+            await conn.close()
 
 
 async def _wait_table(job, name, status, timeout):

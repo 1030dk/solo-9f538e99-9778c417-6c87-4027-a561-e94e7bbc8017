@@ -11,6 +11,8 @@ class Settings:
     backup_dir: str
     retry_window_seconds: float
     copy_itersize: int
+    cursor_ttl_seconds: float
+    restore_sweep_interval: float
 
     @staticmethod
     def from_env() -> "Settings":
@@ -21,6 +23,12 @@ class Settings:
             backup_dir=os.environ.get("BACKUP_DIR", "/data/backups"),
             retry_window_seconds=float(os.environ.get("RETRY_WINDOW_SECONDS", "30")),
             copy_itersize=int(os.environ.get("COPY_ITERSIZE", "2000")),
+            # 续页凭据自首页起的有效期（需求固定 2 分钟）
+            cursor_ttl_seconds=float(os.environ.get("CURSOR_TTL_SECONDS", "120")),
+            # 退役查询表的巡检间隔
+            restore_sweep_interval=float(
+                os.environ.get("RESTORE_SWEEP_INTERVAL", "5")
+            ),
         )
 
 
